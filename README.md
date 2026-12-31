@@ -1,82 +1,117 @@
 # Stickystein
 
-Next.js + Bun + PostgreSQL/pgvector app for asking questions over indexed PDFs with citations.
+Ask questions about indexed PDFs. Stickystein stores page chunks in PostgreSQL with pgvector and combines lexical and vector retrieval. When retrieval finds passages, the app generates an answer with citations to them. It does not verify source claims.
 
-## Setup
+The app has no sign-in flow and all browsers share one public user. Do not expose it to untrusted users.
 
-1. Install dependencies:
-   `bun install`
-2. Copy envs:
-   `cp .env.example .env`
-3. For local Ollama indexing, copy the local override:
-   `cp .env.local.example .env.local`
-4. Run migrations:
-   `bun run db:migrate`
+## Run a local smoke test
 
-## Bun Commands
+Install [Bun](https://bun.sh) and PostgreSQL with [pgvector](https://github.com/pgvector/pgvector). Use a disposable database and a text PDF with selectable text. Mock providers skip external calls but do not test answer or semantic search quality.
 
-- `bun run dev`
-  Start the app in development mode.
-- `bun run build`
-  Build the app for production.
-- `bun run start`
-  Start the built app.
-- `bun run worker`
-  Start the background worker.
-- `bun run db:migrate`
-  Apply database migrations.
-- `bun run db:migrate:status`
-  Show migration status.
-- `bun run index:check`
-  Verify local Postgres, pgvector, PDF discovery, and the configured embedding provider before indexing.
-- `bun run index:status`
-  Show ready, indexing, and error counts for datasets 9 and 10.
-- `bun run index:compat`
-  Compare a few stored vectors with fresh configured embeddings.
-- `bun run index:compare`
-  Compare the configured remote embeddings with local Ollama for the same text.
-- `bun run index:corpus`
-  Discover PDFs from `PDF_DATA_DIR`, chunk them, embed them, and store them in Postgres.
-- `bun run index:local`
-  Run the local indexing preflight, migrations, and corpus indexing in sequence.
-- `bun run smoke:llm`
-  Run a simple LLM smoke test using the current `LLM_*` env vars.
-- `bun run test`
-  Run all tests.
-- `bun run test:unit`
-  Run unit tests.
-- `bun run test:integration`
-  Run integration tests.
-- `bun run test:e2e`
-  Run render/e2e-style tests.
-- `bun run check`
-  Run lint, typecheck, and tests.
-- `bun run scrape`
-  Run the scraping script.
+1. In a clean checkout, install dependencies and create `.env`.
 
-## Notes
+   ```bash
+   bun install
+   cp -n .env.example .env
+   ```
 
-- `DATABASE_URL` is required for migrations and runtime DB access.
-- `PDF_DATA_DIR` controls which PDF folder `bun run index:corpus` scans.
-- `EMBEDDING_*` env vars control indexing and query embedding.
-- `LLM_*` env vars control answer generation.
-- `.env.local` is the intended place for local Ollama overrides so the base `.env` can stay unchanged.
-- The checked-in local override targets `qwen3-embedding:8b` on Ollama with a smaller batch size and longer timeout for local runs.
+2. Set these entries in `.env`. Use your own `DATABASE_URL` in place of the local example.
 
-## This VPS
+   ```dotenv
+   DATABASE_URL=postgres://127.0.0.1:5432/stickystein
+   PDF_DATA_DIR=data
+   LLM_PROVIDER=mock
+   EMBEDDING_PROVIDER=mock
+   EMBEDDING_DIMENSIONS=128
+   ```
 
-The app is intentionally open: there is no sign-in, magic-link, or OAuth flow. Every request acts as the public user.
+   Keep other settings from [`.env.example`](./.env.example). The database user must be able to create the pgvector extension and tables.
 
-The `e-files-web.service` process reads `.env`. Both `LLM_*` and `EMBEDDING_*` use the SwissAI LB at `http://127.0.0.1:2456/v1`. Chat uses a Qwen3 model from that catalog; query embeddings use `RCP-AIaaS/Qwen/Qwen3-Embedding-8B` at 128 dimensions. The direct Bun indexing scripts load `.env.local`, which uses the same SwissAI LB and embedding model for PDFs. Nginx forwards web requests to the app; it does not generate embeddings.
+3. Add the PDF.
 
-Run `bun run index:compat` if the embedding model or provider changes. It compares a few stored chunks with fresh embeddings and reports cosine similarity; it does not change stored vectors. The corpus indexer skips documents already marked ready.
+   ```bash
+   mkdir -p data
+   cp /path/to/document.pdf data/
+   ```
 
-Embeddings are intentionally mixed. Chunks written before the SwissAI cutover remain in the legacy provider's 128-dimensional space; new chunks use SwissAI's 128-dimensional space. Both live in the same `document_chunks.embedding` column and are queried with SwissAI embeddings. The two providers' vectors are close enough (cosine around 0.988–0.992 on sampled chunks) that the corpus does not need a full re-embed to keep using older chunks.
+4. Create the schema, check prerequisites, and index the PDF.
 
-### Background Indexing
+   ```bash
+   bun run db:migrate
+   bun run index:check
+   bun run index:corpus
+   ```
 
-The PM2 app in `ecosystem.config.cjs` runs DataSet 9 followed by DataSet 10 with SwissAI LB embeddings and writes progress to PM2 logs. Install PM2 with `bun add -g pm2`, then start it with `pm2 start ecosystem.config.cjs`.
+   Unchanged documents already marked ready are skipped.
 
-Check it with `pm2 status`, `pm2 logs stickystein-index`, or `bun run index:status`. Stop it with `pm2 stop stickystein-index`; use `pm2 restart stickystein-index` to resume after a failure. The indexer skips documents already marked ready. PM2 runs after you close SSH.
+5. Start the app and open <http://127.0.0.1:3000>. Confirm the document appears under **Indexed PDFs**. Ask about a distinctive phrase. If retrieval finds passages, the answer begins with `Mock grounded answer` and cites them.
 
-On this VPS, the user crontab has an `@reboot` hook (`~/bin/stickystein-pm2-resurrect.sh`) that waits for Postgres, then restores `~/.pm2/dump.pm2`. The PM2 app is configured to restart on crashes and to stop on a clean exit code 0, so a completed corpus run does not loop.
+   ```bash
+   bun run dev --hostname 127.0.0.1
+   ```
+
+6. Check the web process independently of the database and providers.
+
+   ```bash
+   curl --fail http://127.0.0.1:3000/api/health
+   ```
+
+   The response contains `"service":"e-files-rag"`. This endpoint does not check database or provider health.
+
+## Configure providers
+
+Remote chat and embedding providers receive PDF passages and your questions. Use them only if you can share that data.
+
+For chat, set `LLM_PROVIDER=openai-compatible` and configure `LLM_API_KEY`, `LLM_BASE_URL`, and `LLM_MODEL`. For embeddings, set `EMBEDDING_PROVIDER=openai-compatible` and its matching values. Store machine-specific overrides in `.env.local`. Git ignores both environment files.
+
+To use Ollama embeddings, start its server in one terminal:
+
+```bash
+ollama serve
+```
+
+If `.env.local` already exists, merge the example settings by hand. Otherwise, copy the example. Pull the model in another terminal:
+
+```bash
+cp -n .env.local.example .env.local
+ollama pull qwen3-embedding:8b
+```
+
+The [local override](./.env.local.example) selects `qwen3-embedding:8b`, batch size 4, a longer timeout, and mock chat. Configure `LLM_*` for generated answers.
+
+The schema stores 128-dimensional vectors. Use one vector space for indexing and queries. Matching dimensions do not make models compatible. When switching away from mock embeddings, use a new database or fully reindex every document.
+
+`bun run index:compat` checks up to five stored `VOL00010` chunks against fresh embeddings. It reports cosine similarity without writes. Its hard-coded filter ignores other volumes.
+
+Production requires `DATABASE_URL` and a `BETTER_AUTH_SECRET` of at least 32 characters.
+
+## Routine commands
+
+| Command | Purpose |
+| --- | --- |
+| `bun run db:migrate:status` | List applied and pending migrations. |
+| `bun run smoke:llm` | Check chat. Mock mode exits after identifying the provider. |
+| `bun run index:local` | Check prerequisites, apply migrations, and index the corpus. This writes to the database. |
+| `bun run index:status` | Show counts for `VOL00009` and `VOL00010` only. |
+| `bun run index:compare` | Call both providers hard-coded in `scripts/compare-embedding-providers.ts`. |
+| `bun run worker` | Consume queued indexing jobs until stopped. |
+
+The `POST /api/index/run` endpoint enqueues jobs and requires an `x-admin-token` matching `ADMIN_INGEST_TOKEN`. Run one worker in a separate process to consume them. `index:corpus` indexes directly without the worker.
+
+The optional scraper in `scripts/scrape_e.js` downloads DOJ Data Sets 9 and 10. It needs Playwright, which is not declared in `package.json`. Read its output and concurrency options before use. Do not commit credentials or corpus files.
+
+## Verify changes
+
+Run the unit suite:
+
+```bash
+bun run test:unit
+```
+
+Integration tests can apply migrations to `DATABASE_URL`. The PDF parsing test requires a text PDF under `data/`. Use the disposable database and add the fixture before running the complete check:
+
+```bash
+bun run check
+```
+
+The check runs lint, TypeScript checks, and all tests. Narrower suites include `bun run test:integration`, `bun run test:e2e`, `bun run lint`, `bun run typecheck`, and `bun run build`. The e2e suite checks server-side rendering without a browser.
